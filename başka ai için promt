@@ -1,0 +1,85 @@
+# PROJE DEVRİ: ESP32-C6 Step Motorlu Denge Robotu (v30)
+
+Çalışan ve test edilmiş
+kısımları gereksiz yere değiştirme; bir değişiklik yaparken neyi neden değiştirdiğini
+kısaca açıkla. Emin olmadığın bir şeyi kesinmiş gibi söyleme.
+
+## 1. DONANIM
+- MCU: ESP32-C6 Super Mini (tek çekirdek RISC-V), Arduino IDE 2.3.x,
+  esp32 core 3.3.x, kart: "ESP32C6 Dev Module" / MakerGO ESP32 C6 SuperMini, USB CDC On Boot: Enabled
+- Sürücü: 2x A4988, Motor: 2x NEMA17, besleme 6x 18650 (pil paketi teker hizasında)
+- Sensör: MPU6050, I2C adres 0x68
+- Tekerlek çapı 100 mm; ağırlık merkezi teker miline çok yakın (~40 mm); sensör milden ~100 mm yukarıda
+
+## 2. PİN BAĞLANTILARI
+| Sinyal | GPIO |
+|---|---|
+| Sağ motor STEP / DIR | 0 / 1 |
+| Sol motor STEP / DIR | 2 / 6 |
+| ENABLE (iki sürücü ortak, aktif-LOW) | 9 |
+| MS1 / MS2 / MS3 (iki sürücü ortak) | 14 / 15 / 18 |
+| MPU6050 SDA / SCL | 7 / 8 |
+Notlar: GPIO9 ESP32-C6'nın BOOT pinidir. GPIO15'te kart üstü LED var (MS2 HIGH iken yanar, sorun değil).
+Normal çalışmada mikroadım 1/16 (MS1-3 hepsi HIGH) → 3200 adım/tur.
+
+## 3. YÖN / EKSEN AYARLARI (sahada doğrulandı, DEĞİŞTİRME)
+- MPU6050 dik monte, kart tekerlere paralel: X ekseni yukarı, Y ekseni ileri, Z yana.
+- Eğim açısı = atan2(-ay, ax) * ANGLE_SIGN, eğim hızı = gyro Z
+- ANGLE_SIGN = -1, STEER_SIGN = -1, INVERT_R = true, INVERT_L = false
+- Robot dikken ham ivme ~ ax=+1.0 g
+
+## 4. YAZILIM MİMARİSİ
+- Step darbeleri: donanım zamanlayıcı ISR, 40 kHz, faz akümülatörü (hız = adım/s, 1/16 adım biriminde).
+- Denge kontrolü: FreeRTOS görevi, öncelik 20 (lwIP'nin üstünde), 500 Hz (vTaskDelayUntil 2 ms).
+  ESP32-C6 tek çekirdekli olduğu için web trafiği denge görevini geciktiremesin diye bu yapı seçildi.
+- loop(): düşük öncelikli işler (DNS, telemetri, seri yazdırma).
+- Kontrol yapısı (JJRobots B-ROBOT / BalancingWii ile aynı kaskad):
+  * İç döngü: ivme = KP*(açı - hedefAçı) + KD*gyro → motor hızı = ivmenin integrali
+  * Dış döngü: hedefAçı = -(KV*(hızTahmini - vCmd) + KX*konumHatası + iAng)
+  * hızTahmini = motorHızı + RATE_COMP*gyro (gövde dönüşü telafili, 0.95 alçak geçiren)
+  * Kazançlar fizikten hesaplanıyor (computeGains): WN=11, ZETA=2.0, STOP_W=1.0, STOP_Z=1.0
+- Açı filtresi: tamamlayıcı filtre ALPHA=0.9985 (~1.3 sn), MPU DLPF 20 Hz, ±500 dps, ±2 g.
+  İvme vektörü |a|≈1g değilse ivmeölçer kullanılmaz.
+- Kalibrasyon: açılışta 1 bip → 2 sn bekleme → 3 sn (600 örnek) ölçüm → 2σ dışını atıp ortalama
+  = dik konum + gyro sıfırı → 2 bip. (Bip = motorlara ileri-geri mikro adım.) Flash'a kayıt YOK.
+- Başlama: dik (±3°) ve sakin (<15°/s) 1 sn → dengeye geçer. Devrilme 40°.
+  Motor 0.3 sn tam hızda kalırsa "kaldırıldı" kabul edilip durur.
+- Hareket durum makinesi: HOLD / DRIVE / STOPPING.
+  Joystick hızı rampalı (0.5 m/s², max 0.25 m/s); robot bu hızın integrali olan REFERANS YOLU takip eder
+  (konumHatası += (motorHızı - vCmd)*dt). Böylece ileri/geri hız eşit ve durunca geri çekilmez.
+- I terimi (iAng, derece): sadece HOLD'da, ev noktasına 5 cm yakın ve yavaşken birikir, ±2° sınırlı;
+  sürüşte SIFIRLANMAZ, dondurulur (dik konum kalibrasyon farkını telafi eder).
+
+## 5. KUMANDA / WEB
+- Wi-Fi AP: SSID "DengeRobotu", şifre "12345678", IP 192.168.4.1, WiFi.setSleep(false)
+- Captive portal: DNSServer tüm alan adlarını 192.168.4.1'e yönlendirir + onNotFound redirect
+- Kütüphaneler: "ESP Async WebServer" ve "Async TCP" (ikisi de ESP32Async). Eski me-no-dev
+  sürümleri core 3.x ile DERLENMEZ (mbedtls_md5_starts_ret hatası).
+- WebSocket /ws protokolü:
+  * İstemci → robot: 2 byte binary int8 [x, y] (-100..100) joystick, 20 Hz; 500 ms gelmezse komut 0
+  * Metin komutları: g,P,I,D (PID yüzdeleri) | L,1/0 motor lab | M,ms1,ms2,ms3 | R,1/0 DIR |
+    E,1/0 ENABLE | S tek darbe | C,1/0 sürekli darbe | N,adet (0=dur) | Z sayaç sıfırla
+  * Robot → istemci: "T,açı,hedef" 25 Hz grafik | durum metni 5 Hz |
+    "B,KP,KI,KD,pP,pI,pD" bağlanınca | "Q,lab,ms,dir,en,darbe,derece,kalan" 5 Hz
+- Arayüz özellikleri:
+  * Sanal joystick
+  * EĞİTİM MODU: P/I/D için 270° döner potansiyometreler (daire çizerek çevrilir; %100 = çizgi yukarı;
+    asimetrik aralık P 85–250%, I 0–400%, D 60–250%), RESET, canlı açı/hedef grafiği + salınım (RMS)
+  * MOTOR LAB: denge kapalı; MS1-3 düğmeleri + mikroadım tablosu, DIR, ENABLE, PULSE
+    (dokun=1, basılı=200 darbe/sn), N adım gönderme kutusu (rakam klavyesi, önizleme, DUR), sayaç
+
+## 6. ÖĞRENİLEN DERSLER (BUNLARI TEKRARLAMA)
+- MS pinleri yanlış tanımlıyken sürücü tam adımda kalıyor, robot 16 kat sert tepki veriyordu.
+- Dış döngü (konum) kazancı fazla güçlüyken robot ev noktasını 2 kat aşıyordu. Mevcut ayar simülasyonla
+  seçildi; değiştireceksen önce simüle et.
+- Sürüşte I terimini sıfırlamak ileri/geri hız farkı ve durunca geri kaymaya yol açtı.
+- Çalışma sırasında dik konumu otomatik "öğrenme" denendi, kullanıcı istemedi (salınım ölçümü bozar).
+- Gyro'nun yaw ekseniyle yön tutma denendi, işaret bilinmeden eklendiği için kötüleştirdi.
+- BalancingWii'nin varsayılan PID'leri bu robotta (alçak ağırlık merkezi) simülasyonda devriliyor;
+  birebir kopyalama işe yaramaz.
+- Tek tekerden kaynaklı sağa-sola titreme yazılım değil, mekanik (teker vidası boşluğu / Vref farkı) olabilir.
+
+## 7. SONRAKİ ADIM
+[Buraya ne yapmak istediğini yaz]
+
+## 8. MEVCUT KOD (v30)
